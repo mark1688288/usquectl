@@ -1,0 +1,2263 @@
+#!/bin/zsh
+set -euo pipefail
+
+# ==============================================================================
+# usquectl - macOS launchd controller for usque (Cloudflare WARP MASQUE proxy)
+# ==============================================================================
+
+zmodload -F zsh/stat b:zstat
+zmodload zsh/datetime
+
+SCRIPT_PATH="${0:A}"
+
+# Capture USQUECTL_LANG from environment before sourcing usquectl.conf
+ENV_USQUECTL_LANG="${USQUECTL_LANG:-}"
+CLI_LANG=""
+UI_LANG="en"
+USQUECTL_LANG="en"
+I18N_LOADED=0
+I18N_LOADED_LANG=""
+REMAINING_ARGS=()
+REPLY=""
+
+# --- Default configuration (overridable via ~/Library/Application Support/usque/usquectl.conf) ---
+DIR="$HOME/Library/Application Support/usque"
+BIN="$DIR/usque"
+CFG="$DIR/config.json"
+CONF="$DIR/usquectl.conf"
+LOGDIR="$DIR/logs"
+LOGFILE=""
+
+LABEL="com.user.usque"
+LOGROTATE_LABEL="com.user.usque.logrotate"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOGROTATE_PLIST="$HOME/Library/LaunchAgents/$LOGROTATE_LABEL.plist"
+DOMAIN="gui/$UID"
+
+BIND="127.0.0.1"
+PORT=1080
+EXTRA=(-s zt-masque.cloudflareclient.com)
+
+LOG_MAX_SIZE_MB=5
+LOG_KEEP_COUNT=3
+LOG_CHECK_INTERVAL=3600
+
+CONF_LOADED=0
+ROTATE_LOCK=""
+ROTATE_TMP=""
+
+# Shared output globals for zero-fork helpers
+SVC_LOADED=0
+SVC_STATE=""
+SVC_PID=""
+SVC_EXIT=""
+
+LISTENER_OWNED=0
+LISTENER_CMD=""
+LISTENER_PID=""
+
+DRIFT_MAIN=0
+DRIFT_ROTATE=0
+DRIFT_ANY=0
+ACTUAL_BIND=""
+ACTUAL_PORT=""
+ACTUAL_ROT_SCRIPT=""
+typeset -ga PLIST_PROG_ARGS=()
+
+LOG_ACTIVE_EXISTS=0
+LOG_ACTIVE_SZ=0
+LOG_ARCHIVE_SZ=0
+LOG_LEGACY_SZ=0
+LOG_TOTAL_SZ=0
+typeset -ga LOG_ARCHIVES=()
+typeset -ga LOG_LEGACY_FILES=()
+typeset -gA LOG_FILE_SIZES=()
+typeset -gA LOG_FILE_MTIMES=()
+
+# --- Terminal colors (auto-disabled when piped or NO_COLOR is set) ---
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET=""
+  C_BOLD=""
+  C_DIM=""
+  C_RED=""
+  C_GREEN=""
+  C_YELLOW=""
+  C_CYAN=""
+fi
+
+# ==============================================================================
+# Lazy Single-Table i18n Catalogs (en = Default English, zh = Traditional Chinese)
+# ==============================================================================
+typeset -gA MSG=()
+
+load_catalog_en() {
+  MSG=(
+    err_lang_missing_val   "--lang requires a language code (supported: en, zh)"
+    err_lang_unsupported   "Unsupported language: '%s' (supported: en, zh)"
+    err_unknown_cmd        "Unknown command: %s"
+    err_unknown_opt        "Unknown option: %s"
+    err_unknown_opt_logs   "Unknown option: %s (run 'usquectl logs --help' for usage)"
+    err_unknown_config_sub "Unknown config subcommand: %s"
+    err_unsupported_shell  "Unsupported shell for completion: '%s' (supported: zsh)"
+
+    err_cfg_bind_empty     "Config error: BIND cannot be empty (check %s)"
+    err_cfg_port           "Config error: PORT must be an integer between 1 and 65535 (got: %s)"
+    err_cfg_max_size       "Config error: LOG_MAX_SIZE_MB must be an integer >= 1 (got: %s)"
+    err_cfg_keep_count     "Config error: LOG_KEEP_COUNT must be an integer >= 0 (got: %s)"
+    err_cfg_interval       "Config error: LOG_CHECK_INTERVAL must be an integer >= 60 seconds (got: %s)"
+
+    err_bin_not_found      "Executable not found: %s"
+    err_cfg_not_found      "Config file not found: %s"
+    err_plist_lint         "Generated plist failed validation (%s): %s"
+
+    warn_bootout_timeout   "Timed out waiting for %s to unload (still reported as loaded)"
+    info_legacy_cleaned    "Removed legacy log files: %s"
+    err_rotate_lock        "Failed to acquire log rotation lock (another rotation may be in progress): %s"
+
+    ok_install_ready       "Installed and started usque (PID: %s, listening on %s:%s)"
+    ok_install_triggered   "Installed and triggered usque startup (run 'usquectl status' shortly to verify)"
+    ok_logrotate_enabled   "Enabled background log rotation (every %s, rotate >%s MB, keep %s)"
+    ok_already_running     "usque is already running (PID: %s, left untouched)"
+    ok_started_ready       "Started usque (PID: %s, listening on %s:%s)"
+    ok_start_triggered     "Triggered usque startup (run 'usquectl status' to verify)"
+    info_logrotate_synced  "Also enabled background log rotation"
+    info_not_running       "usque is not running"
+    ok_stopped             "Stopped usque"
+    ok_restarted_ready     "Restarted usque with latest configuration (PID: %s, listening on %s:%s)"
+    ok_restarted_triggered "Restarted usque with latest configuration (run 'usquectl status' to verify)"
+    ok_uninstalled_purged  "Uninstalled LaunchAgents and purged logs (preserved usque, config.json, and usquectl.conf)"
+    ok_uninstalled_kept    "Uninstalled LaunchAgents (logs and configs preserved; use 'usquectl uninstall --purge' to also remove logs)"
+
+    err_lines_missing      "%s requires a line count"
+    err_lines_invalid      "Line count must be a non-negative integer: %s"
+    warn_no_log_has_legacy "Log file not found: %s (legacy stderr.log detected; run 'usquectl install' to switch to unified logging)"
+    info_no_logfile        "No log file yet: %s"
+    info_following_log     "Following %s (press Ctrl+C to exit)..."
+
+    info_rotate_no_file    "No log file to rotate: %s"
+    info_rotate_empty      "Active log is empty; nothing to rotate"
+    info_rotate_below      "Active log is below threshold (%s / %s MB); skipping rotation (use --force to rotate anyway)"
+    ok_rotate_zero_keep    "Truncated active log (%s; LOG_KEEP_COUNT is set to 0)"
+    ok_rotate_done         "Rotated log: %s -> %s (%s), keeping up to %s archive(s)"
+
+    err_clear_conflict     "--current-only and --archives-only cannot be used together"
+    info_clear_no_dir      "Logs directory does not exist yet; nothing to clear"
+    ok_clear_done          "Cleared logs and freed %s"
+    info_clear_already_empty "Logs are already empty; nothing to clear"
+
+    logs_size_title        "Log Usage & Rotation Status"
+    logs_size_dir          "  Directory: %s"
+    logs_size_active       "  Active   : %s  %s / %s MB (%s%%)"
+    logs_size_active_none  "  Active   : %snot created yet (%s)%s"
+    logs_size_archives_hdr "  Archives (%s):"
+    logs_size_archives_none "  Archives : %sno .gz archives%s"
+    logs_size_legacy       "  %sLegacy%s   : %s (run 'usquectl logs clear' to remove)"
+    logs_size_total        "  Total    : %s%s%s"
+    logs_size_rotation     "  Rotation : %s (every %s, >%s MB, keep %s)"
+
+    status_title           "usque Service Status"
+    status_uptime_suffix   ", uptime: %s"
+    status_svc_exit_suffix " (last exit: %s)"
+    status_svc_running     "  Service : %s● running%s (PID: %s%s)"
+    status_svc_other       "  Service : %s● %s%s%s"
+    status_svc_unloaded    "  Service : %s○ not loaded%s"
+    status_proxy_ok        "  Proxy   : %s✓ %s:%s listening%s (%s, PID: %s)"
+    status_proxy_conflict  "  Proxy   : %s⚠ port %s is in use by another process%s (%s, PID: %s)"
+    status_proxy_none      "  Proxy   : %s✗ port %s not listening%s"
+    status_proxy_drift     " %s[pending restart -> %s:%s]%s"
+    status_log_present     "  Logs    : %s / %s MB (%s archive(s), %s total)"
+    status_log_missing     "  Logs    : %snot created yet%s (%s archive(s), %s total)"
+    status_rot_script_missing " %s[warning: target script not found; re-run 'usquectl install']%s"
+    status_rot_last_exit   " %s[last exit: %s]%s"
+    status_rot_active      "  Rotation: %s● active%s (every %s, >%s MB, keep %s)%s"
+    status_rot_unloaded    "  Rotation: %s○ not loaded%s (run 'usquectl install' or 'start' to enable)"
+    status_cfg_loaded      "  Config  : %susquectl.conf%s (%s)"
+    status_cfg_default     "  Config  : %sdefaults (run 'usquectl config init' to create a config file)%s"
+    status_cfg_drift       " %s[modified — run 'usquectl restart' to apply]%s"
+
+    err_timeout_missing    "%s requires a timeout in seconds"
+    err_timeout_invalid    "Timeout must be an integer >= 1: %s"
+    err_test_failed        "Proxy connectivity test failed (%s:%s, curl exit %s)"
+    info_test_hint         "Run 'usquectl status' or 'usquectl logs' to inspect the service"
+    ok_test_passed         "SOCKS5 proxy test succeeded (%s:%s)"
+    test_colo_suffix       " (colo: %s)"
+    test_handshake_suffix  " (cold connect + TLS: %s)"
+    test_line_warp         "  WARP    : %s"
+    test_line_ip           "  IP      : %s"
+    test_line_region       "  Location: %s%s"
+    test_line_proto        "  Protocol: %s%s"
+    test_line_latency      "  Latency : %s"
+
+    warn_cfg_exists        "Config file already exists: %s (use --force to overwrite)"
+    ok_cfg_created         "Created config template: %s"
+    info_cfg_apply_hint    "After editing, run 'usquectl restart' to apply changes"
+    cfg_show_title         "usquectl Effective Configuration"
+    cfg_show_src_loaded    "  Source            : %sloaded%s (%s)"
+    cfg_show_src_default   "  Source            : %sbuilt-in defaults (file not created: %s)%s"
+    cfg_show_keep_unit     "%s archive(s)"
+    cfg_show_interval_val  "%s sec (%s)"
+  )
+}
+
+load_catalog_zh() {
+  MSG+=(
+    err_lang_missing_val   "--lang 需要指定語言代碼（支援: en, zh）"
+    err_lang_unsupported   "不支援的語言: '%s'（支援: en, zh）"
+    err_unknown_cmd        "未知指令: %s"
+    err_unknown_opt        "未知選項: %s"
+    err_unknown_opt_logs   "未知選項: %s（請執行 'usquectl logs --help' 查看用法）"
+    err_unknown_config_sub "未知 config 子指令: %s"
+    err_unsupported_shell  "不支援此 Shell 的自動補全: '%s'（僅支援: zsh）"
+
+    err_cfg_bind_empty     "設定錯誤: BIND 不可為空（請檢查 %s）"
+    err_cfg_port           "設定錯誤: PORT 必須為 1–65535 之間的整數（目前值: %s）"
+    err_cfg_max_size       "設定錯誤: LOG_MAX_SIZE_MB 必須為 >= 1 的整數（目前值: %s）"
+    err_cfg_keep_count     "設定錯誤: LOG_KEEP_COUNT 必須為 >= 0 的整數（目前值: %s）"
+    err_cfg_interval       "設定錯誤: LOG_CHECK_INTERVAL 必須為 >= 60 秒的整數（目前值: %s）"
+
+    err_bin_not_found      "找不到可執行檔: %s"
+    err_cfg_not_found      "找不到設定檔: %s"
+    err_plist_lint         "產生的 plist 驗證失敗 (%s): %s"
+
+    warn_bootout_timeout   "等待 %s 卸載逾時（仍顯示為已載入）"
+    info_legacy_cleaned    "已自動清除舊版日誌檔: %s"
+    err_rotate_lock        "無法取得日誌輪替鎖（可能有另一個輪替程序正在執行）: %s"
+
+    ok_install_ready       "已安裝並啟動 usque（PID: %s，監聽 %s:%s）"
+    ok_install_triggered   "已安裝並觸發啟動 usque（請稍後執行 'usquectl status' 確認狀態）"
+    ok_logrotate_enabled   "已啟用背景自動日誌輪替（每 %s檢查，>%s MB 輪替，保留 %s 份）"
+    ok_already_running     "usque 已在運行中（PID: %s，未重新啟動）"
+    ok_started_ready       "已啟動 usque（PID: %s，監聽 %s:%s）"
+    ok_start_triggered     "已觸發啟動 usque（請執行 'usquectl status' 確認狀態）"
+    info_logrotate_synced  "已同步啟用背景自動日誌輪替"
+    info_not_running       "usque 未在運行"
+    ok_stopped             "已停止 usque"
+    ok_restarted_ready     "已重啟 usque 並套用最新設定（PID: %s，監聽 %s:%s）"
+    ok_restarted_triggered "已重啟 usque 並套用最新設定（請執行 'usquectl status' 確認狀態）"
+    ok_uninstalled_purged  "已卸載 LaunchAgents 並清空日誌（已保留 usque、config.json 及 usquectl.conf）"
+    ok_uninstalled_kept    "已卸載 LaunchAgents（已保留日誌與設定檔；如需一併清除日誌，請執行 'usquectl uninstall --purge'）"
+
+    err_lines_missing      "%s 需要指定行數"
+    err_lines_invalid      "行數必須為非負整數: %s"
+    warn_no_log_has_legacy "尚無 %s（偵測到舊版 stderr.log，請執行 'usquectl install' 切換至統一日誌）"
+    info_no_logfile        "尚無日誌檔案: %s"
+    info_following_log     "正在即時追蹤 %s（按 Ctrl+C 離開）..."
+
+    info_rotate_no_file    "尚無日誌檔案，無需輪替: %s"
+    info_rotate_empty      "目前日誌為空，無需輪替"
+    info_rotate_below      "目前日誌未達上限（%s / %s MB），無需輪替（可使用 --force 強制執行）"
+    ok_rotate_zero_keep    "已清空目前日誌（%s；保留份數設為 0）"
+    ok_rotate_done         "已完成日誌輪替: %s -> %s (%s)，最多保留 %s 份備份"
+
+    err_clear_conflict     "--current-only 與 --archives-only 不可同時使用"
+    info_clear_no_dir      "logs 目錄尚未存在，無需清理"
+    ok_clear_done          "已清理日誌，共釋放 %s"
+    info_clear_already_empty "日誌已為空，無需清理"
+
+    logs_size_title        "日誌容量與輪替狀態"
+    logs_size_dir          "  目錄: %s"
+    logs_size_active       "  目前: %s  %s / %s MB (%s%%)"
+    logs_size_active_none  "  目前: %s尚未建立 (%s)%s"
+    logs_size_archives_hdr "  備份 (%s 份):"
+    logs_size_archives_none "  備份: %s無 .gz 備份檔%s"
+    logs_size_legacy       "  %s舊檔%s: %s（可執行 'usquectl logs clear' 清除）"
+    logs_size_total        "  總計: %s%s%s"
+    logs_size_rotation     "  輪替: %s（每 %s檢查，>%s MB 輪替，保留 %s 份）"
+
+    status_title           "usque 服務狀態"
+    status_uptime_suffix   "，已運行: %s"
+    status_svc_exit_suffix "（上次結束碼: %s）"
+    status_svc_running     "  服務: %s● running%s (PID: %s%s)"
+    status_svc_other       "  服務: %s● %s%s%s"
+    status_svc_unloaded    "  服務: %s○ not loaded%s"
+    status_proxy_ok        "  代理: %s✓ %s:%s listening%s (%s, PID: %s)"
+    status_proxy_conflict  "  代理: %s⚠ 埠號 %s 已被其他程序佔用%s (%s, PID: %s)"
+    status_proxy_none      "  代理: %s✗ 埠號 %s 未在監聽%s"
+    status_proxy_drift     " %s[待重啟套用 -> %s:%s]%s"
+    status_log_present     "  日誌: %s / %s MB（備份 %s 份，總計 %s）"
+    status_log_missing     "  日誌: %s尚未建立%s（備份 %s 份，總計 %s）"
+    status_rot_script_missing " %s[警告: 指向的腳本不存在，請重新執行 'usquectl install']%s"
+    status_rot_last_exit   " %s[上次結束碼: %s]%s"
+    status_rot_active      "  輪替: %s● active%s（每 %s，>%s MB，保留 %s 份）%s"
+    status_rot_unloaded    "  輪替: %s○ not loaded%s（請執行 'usquectl install' 或 'start' 以啟用）"
+    status_cfg_loaded      "  設定: %susquectl.conf%s (%s)"
+    status_cfg_default     "  設定: %s預設值（可執行 'usquectl config init' 建立設定檔）%s"
+    status_cfg_drift       " %s[設定已變更，請執行 'usquectl restart' 套用]%s"
+
+    err_timeout_missing    "%s 需要指定秒數"
+    err_timeout_invalid    "逾時秒數必須為 >= 1 的整數: %s"
+    err_test_failed        "代理連線測試失敗（%s:%s，curl 結束碼 %s）"
+    info_test_hint         "請執行 'usquectl status' 或 'usquectl logs' 檢查服務狀態"
+    ok_test_passed         "SOCKS5 代理測試成功（%s:%s）"
+    test_colo_suffix       " (節點: %s)"
+    test_handshake_suffix  "（首次連線含 TLS 握手: %s）"
+    test_line_warp         "  WARP: %s"
+    test_line_ip           "  IP  : %s"
+    test_line_region       "  地區: %s%s"
+    test_line_proto        "  協定: %s%s"
+    test_line_latency      "  延遲: %s"
+
+    warn_cfg_exists        "設定檔已存在: %s（如需覆寫請加上 --force）"
+    ok_cfg_created         "已建立設定檔範本: %s"
+    info_cfg_apply_hint    "編輯完成後，執行 'usquectl restart' 即可套用新設定"
+    cfg_show_title         "usquectl 生效設定"
+    cfg_show_src_loaded    "  來源              : %s已載入%s (%s)"
+    cfg_show_src_default   "  來源              : %s內建預設值（檔案尚未建立: %s）%s"
+    cfg_show_keep_unit     "%s 份"
+    cfg_show_interval_val  "%s 秒（%s）"
+  )
+}
+
+ensure_i18n_loaded() {
+  if (( I18N_LOADED )) && [[ "$I18N_LOADED_LANG" == "$UI_LANG" ]]; then
+    return 0
+  fi
+  load_catalog_en
+  if [[ "$UI_LANG" == "zh" ]]; then
+    load_catalog_zh
+  fi
+  I18N_LOADED=1
+  I18N_LOADED_LANG="$UI_LANG"
+}
+
+# --- Logging & i18n formatting helpers ---
+info() { print -r -- "${C_CYAN}ℹ${C_RESET} $*"; }
+ok()   { print -r -- "${C_GREEN}✓${C_RESET} $*"; }
+warn() { print -r -- "${C_YELLOW}⚠${C_RESET} $*" >&2; }
+err()  { print -r -- "${C_RED}✗${C_RESET} $*" >&2; }
+
+format_msg() {
+  ensure_i18n_loaded
+  local key="$1"
+  shift
+  local tpl="${MSG[$key]-$key}"
+  if (( $# > 0 )); then
+    printf -v REPLY -- "$tpl" "$@"
+  else
+    REPLY="$tpl"
+  fi
+}
+
+msg()      { local REPLY=""; format_msg "$@"; print -r -- "$REPLY"; }
+info_msg() { local REPLY=""; format_msg "$@"; info "$REPLY"; }
+ok_msg()   { local REPLY=""; format_msg "$@"; ok "$REPLY"; }
+warn_msg() { local REPLY=""; format_msg "$@"; warn "$REPLY"; }
+err_msg()  { local REPLY=""; format_msg "$@"; err "$REPLY"; }
+
+# --- Centralized bilingual help screens (0-fork print) ---
+print_help() {
+  local topic="${1:-main}"
+  case "${topic}:${UI_LANG}" in
+    main:zh)
+      print -r -- 'usquectl - 管理 macOS launchd 上的 usque SOCKS5 代理服務
+
+用法: usquectl [--lang <en|zh>] <指令> [選項]
+
+服務管理:
+  install                     安裝並啟動主服務與背景自動日誌輪替（自動清除舊版 stdout/stderr 日誌）
+  start                       啟動服務（已在運行時不會誤殺重啟）
+  stop                        安全停止主服務
+  restart                     重新載入 usquectl.conf 更新 plist 並重啟服務
+  status                      顯示服務狀態、PID/運行時間、埠號、日誌容量與設定漂移狀態（預設）
+  uninstall [--purge]         卸載所有 LaunchAgent（加 --purge 一併清空 logs）
+
+日誌管理:
+  logs [-n N] [--no-follow]   檢視或即時追蹤 usque.log（預設最後 80 行，tail -F）
+  logs size                   顯示日誌大小、.gz 備份明細與輪替狀態
+  logs rotate [--force]       手動檢查或強制執行 copytruncate + gzip 輪替
+  logs clear [--current-only|--archives-only]
+                              清空目前日誌與舊 .gz 備份（別名: clean）
+
+診斷與設定:
+  test [--raw] [--timeout N]  透過 SOCKS5 代理測試 WARP 連線、IP 與延遲
+  config [show|init|path]     檢視設定、建立 usquectl.conf 範本或顯示路徑
+  completion [zsh]            輸出 Zsh Tab 自動補全腳本
+  help, -h, --help            顯示本說明
+
+全域選項 / 環境變數:
+  --lang <en|zh>              覆寫本次指令的顯示語言（預設: en）
+  USQUECTL_LANG=<en|zh>       透過環境變數或 usquectl.conf 設定顯示語言'
+      ;;
+    main:*)
+      print -r -- 'usquectl - Manage the usque SOCKS5 proxy service on macOS launchd
+
+Usage: usquectl [--lang <en|zh>] <command> [options]
+
+Service Lifecycle:
+  install                     Install and start main service & background log rotation (cleans legacy stdout/stderr logs)
+  start                       Start service (leaves an already-running instance untouched)
+  stop                        Gracefully stop the main service
+  restart                     Reload usquectl.conf, regenerate plists, and restart service
+  status                      Show service state, PID/uptime, port, log usage, and config drift (default)
+  uninstall [--purge]         Unload and remove LaunchAgents (--purge also clears logs)
+
+Log Management:
+  logs [-n N] [--no-follow]   View or live-follow usque.log (default: last 80 lines via tail -F)
+  logs size                   Show log size, .gz archive breakdown, and rotation status
+  logs rotate [--force]       Check threshold or force copytruncate + gzip rotation
+  logs clear [--current-only|--archives-only]
+                              Clear active log and rotated .gz archives (alias: clean)
+
+Diagnostics & Config:
+  test [--raw] [--timeout N]  Test WARP connectivity, exit IP, and latency via SOCKS5
+  config [show|init|path]     Show effective config, create usquectl.conf template, or print path
+  completion [zsh]            Generate Zsh tab completion script
+  help, -h, --help            Show this help message
+
+Global Options / Environment:
+  --lang <en|zh>              Override display language for this invocation (default: en)
+  USQUECTL_LANG=<en|zh>       Set display language via environment variable or usquectl.conf'
+      ;;
+    logs:zh)
+      print -r -- '用法: usquectl logs [子指令 / 選項]
+
+檢視日誌（預設）:
+  usquectl logs [-n <行數>] [--no-follow]
+    -n, --lines <N>   顯示最後 N 行（預設 80）
+    --no-follow       僅輸出而不持續追蹤（預設使用 tail -F 即時追蹤）
+
+管理子指令:
+  usquectl logs size                          顯示日誌大小、.gz 備份與自動輪替狀態
+  usquectl logs rotate [--force] [--quiet]    檢查上限並執行 copytruncate + gzip 輪替
+  usquectl logs clear [--current-only|--archives-only]
+                                              清空目前日誌與舊 .gz 備份（別名: clean）'
+      ;;
+    logs:*)
+      print -r -- 'Usage: usquectl logs [subcommand / options]
+
+View Logs (default):
+  usquectl logs [-n <lines>] [--no-follow]
+    -n, --lines <N>   Show the last N lines (default: 80)
+    --no-follow       Print once without following (default follows via tail -F)
+
+Management Subcommands:
+  usquectl logs size                          Show log size, .gz archives, and auto-rotation status
+  usquectl logs rotate [--force] [--quiet]    Check threshold and run copytruncate + gzip rotation
+  usquectl logs clear [--current-only|--archives-only]
+                                              Clear active log and rotated .gz archives (alias: clean)'
+      ;;
+    config:zh)
+      print -r -- '用法: usquectl config [show|init|path]
+  show           檢視目前生效的設定與來源（預設）
+  init [--force] 產生附有註解的 usquectl.conf 設定檔範本
+  path           輸出 usquectl.conf 檔案路徑'
+      ;;
+    config:*)
+      print -r -- 'Usage: usquectl config [show|init|path]
+  show           Show effective configuration values and source (default)
+  init [--force] Generate a commented usquectl.conf template
+  path           Print the path to usquectl.conf'
+      ;;
+    config_init:zh)
+      print -r -- '用法: usquectl config init [--force]
+  於 ~/Library/Application Support/usque/usquectl.conf 產生設定檔範本。
+  -f, --force   覆寫已存在的設定檔'
+      ;;
+    config_init:*)
+      print -r -- 'Usage: usquectl config init [--force]
+  Generate a template config file at ~/Library/Application Support/usque/usquectl.conf.
+  -f, --force   Overwrite an existing config file'
+      ;;
+    test:zh)
+      print -r -- '用法: usquectl test [--raw] [--timeout <秒>]
+  透過 SOCKS5 代理測試 Cloudflare WARP 連線狀態。
+  --raw             輸出完整原始 cdn-cgi/trace 內容
+  -t, --timeout N   設定 curl 逾時秒數（預設 10）'
+      ;;
+    test:*)
+      print -r -- 'Usage: usquectl test [--raw] [--timeout <seconds>]
+  Test Cloudflare WARP connectivity through the SOCKS5 proxy.
+  --raw             Print the full raw cdn-cgi/trace response
+  -t, --timeout N   Set curl max timeout in seconds (default: 10)'
+      ;;
+    uninstall:zh)
+      print -r -- '用法: usquectl uninstall [--purge]
+  卸載 com.user.usque 與 com.user.usque.logrotate 兩個 LaunchAgent。
+  --purge   一併清空 logs 目錄（仍會保留 usque、config.json 及 usquectl.conf）'
+      ;;
+    uninstall:*)
+      print -r -- 'Usage: usquectl uninstall [--purge]
+  Unload and remove both com.user.usque and com.user.usque.logrotate LaunchAgents.
+  --purge   Also clear the logs directory (preserves usque, config.json, and usquectl.conf)'
+      ;;
+    completion:zh)
+      print -r -- '用法: usquectl completion [zsh]
+  輸出 usquectl 的 Zsh Tab 自動補全腳本。
+
+快速啟用（加入 ~/.zshrc）:
+  source <(usquectl completion zsh)
+
+或儲存至 fpath 補全目錄（須於 ~/.zshrc 執行 compinit 前加入 fpath）:
+  mkdir -p ~/.zsh/completions
+  usquectl completion zsh > ~/.zsh/completions/_usquectl
+  # 請確認 ~/.zshrc 包含: fpath=(~/.zsh/completions $fpath)'
+      ;;
+    completion:*)
+      print -r -- 'Usage: usquectl completion [zsh]
+  Output the Zsh tab completion script for usquectl.
+
+Quick Setup (add to ~/.zshrc):
+  source <(usquectl completion zsh)
+
+Or save to an fpath directory (before compinit in ~/.zshrc):
+  mkdir -p ~/.zsh/completions
+  usquectl completion zsh > ~/.zsh/completions/_usquectl
+  # Ensure ~/.zshrc includes: fpath=(~/.zsh/completions $fpath)'
+      ;;
+  esac
+}
+
+# --- Zero-fork file, stat, formatting & language helpers ---
+read_file_raw() {
+  REPLY=""
+  [[ -f "$1" && -r "$1" ]] || return 1
+  IFS= read -rd '' REPLY < "$1" || true
+  return 0
+}
+
+stat_size() {
+  local -A st=()
+  if [[ -f "$1" ]] && zstat -H st "$1" 2>/dev/null; then
+    REPLY="${st[size]}"
+  else
+    REPLY=0
+  fi
+}
+
+format_bytes() {
+  local LC_NUMERIC=C
+  local -i b="${1:-0}"
+  if (( b < 1024 )); then
+    REPLY="${b} B"
+  elif (( b < 1048576 )); then
+    printf -v REPLY "%.1f KB" $(( b / 1024.0 ))
+  elif (( b < 1073741824 )); then
+    printf -v REPLY "%.2f MB" $(( b / 1048576.0 ))
+  else
+    printf -v REPLY "%.2f GB" $(( b / 1073741824.0 ))
+  fi
+}
+
+format_interval() {
+  local -i sec="${1:-0}" n=0
+  if [[ "$UI_LANG" == "zh" ]]; then
+    if (( sec % 86400 == 0 && sec >= 86400 )); then
+      REPLY="$(( sec / 86400 )) 天"
+    elif (( sec % 3600 == 0 && sec >= 3600 )); then
+      REPLY="$(( sec / 3600 )) 小時"
+    elif (( sec % 60 == 0 && sec >= 60 )); then
+      REPLY="$(( sec / 60 )) 分鐘"
+    else
+      REPLY="${sec} 秒"
+    fi
+  else
+    if (( sec % 86400 == 0 && sec >= 86400 )); then
+      n=$(( sec / 86400 ))
+      (( n == 1 )) && REPLY="1 day" || REPLY="$n days"
+    elif (( sec % 3600 == 0 && sec >= 3600 )); then
+      n=$(( sec / 3600 ))
+      (( n == 1 )) && REPLY="1 hour" || REPLY="$n hours"
+    elif (( sec % 60 == 0 && sec >= 60 )); then
+      n=$(( sec / 60 ))
+      (( n == 1 )) && REPLY="1 minute" || REPLY="$n minutes"
+    else
+      (( sec == 1 )) && REPLY="1 second" || REPLY="$sec seconds"
+    fi
+  fi
+}
+
+xml_escape_str() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//\'/&apos;}"
+  REPLY="$s"
+}
+
+xml_unescape_str() {
+  local s="$1"
+  s="${s//&apos;/\'}"
+  s="${s//&quot;/\"}"
+  s="${s//&gt;/>}"
+  s="${s//&lt;/<}"
+  s="${s//&amp;/&}"
+  REPLY="$s"
+}
+
+normalize_lang() {
+  local raw="${1:-en}"
+  local lower="${raw:l}"
+  case "$lower" in
+    en|en-*|en_*|en.*)
+      REPLY="en"
+      return 0
+      ;;
+    zh|zh.*|zh-hant|zh_hant|zh-hant-*|zh_hant_*|zh-hant.*|zh_hant.*|zh-tw|zh_tw|zh-tw.*|zh_tw.*|zh-hk|zh_hk|zh-hk.*|zh_hk.*|zh-mo|zh_mo|zh-mo.*|zh_mo.*)
+      REPLY="zh"
+      return 0
+      ;;
+    *)
+      REPLY=""
+      return 1
+      ;;
+  esac
+}
+
+resolve_lang() {
+  local -i lenient="${1:-0}"
+  local raw=""
+
+  # Highest priority: explicit CLI --lang or environment USQUECTL_LANG (always strict)
+  if [[ -n "$CLI_LANG" ]]; then
+    raw="$CLI_LANG"
+    if ! normalize_lang "$raw"; then
+      err_msg err_lang_unsupported "$raw"
+      exit 1
+    fi
+    UI_LANG="$REPLY"
+    USQUECTL_LANG="$REPLY"
+    return 0
+  fi
+
+  if [[ -n "$ENV_USQUECTL_LANG" ]]; then
+    raw="$ENV_USQUECTL_LANG"
+    if ! normalize_lang "$raw"; then
+      err_msg err_lang_unsupported "$raw"
+      exit 1
+    fi
+    UI_LANG="$REPLY"
+    USQUECTL_LANG="$REPLY"
+    return 0
+  fi
+
+  # Next: USQUECTL_LANG from usquectl.conf (or default 'en')
+  raw="${USQUECTL_LANG:-en}"
+  if ! normalize_lang "$raw"; then
+    if (( lenient )); then
+      UI_LANG="en"
+      USQUECTL_LANG="en"
+      return 0
+    fi
+    err_msg err_lang_unsupported "$raw"
+    exit 1
+  fi
+
+  UI_LANG="$REPLY"
+  USQUECTL_LANG="$REPLY"
+}
+
+peek_conf_lang() {
+  read_file_raw "$CONF" || return 0
+  local line="" trimmed="" val="" last_val=""
+  for line in "${(@f)REPLY}"; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+    if [[ "$trimmed" == export[[:space:]]* ]]; then
+      trimmed="${trimmed#export}"
+      trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+    fi
+    [[ "$trimmed" == USQUECTL_LANG=* ]] || continue
+    val="${trimmed#USQUECTL_LANG=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    if [[ "$val" == \"*\"* ]]; then
+      val="${val#\"}"
+      val="${val%%\"*}"
+    elif [[ "$val" == \'*\'* ]]; then
+      val="${val#\'}"
+      val="${val%%\'*}"
+    else
+      val="${val%%[[:space:]#]*}"
+    fi
+    last_val="$val"
+  done
+  if [[ -n "$last_val" ]]; then
+    USQUECTL_LANG="$last_val"
+  fi
+}
+
+init_early_lang() {
+  peek_conf_lang
+  resolve_lang 1
+}
+
+parse_global_args() {
+  REMAINING_ARGS=()
+  local -i passthrough=0
+  while (( $# > 0 )); do
+    if (( passthrough )); then
+      REMAINING_ARGS+=("$1")
+      shift
+      continue
+    fi
+    case "$1" in
+      --)
+        passthrough=1
+        REMAINING_ARGS+=("$1")
+        ;;
+      --lang)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          resolve_lang 1
+          err_msg err_lang_missing_val
+          exit 1
+        fi
+        CLI_LANG="$2"
+        shift
+        ;;
+      --lang=*)
+        CLI_LANG="${1#--lang=}"
+        if [[ -z "$CLI_LANG" ]]; then
+          resolve_lang 1
+          err_msg err_lang_missing_val
+          exit 1
+        fi
+        ;;
+      *)
+        REMAINING_ARGS+=("$1")
+        ;;
+    esac
+    shift
+  done
+}
+
+# --- Configuration loading & validation ---
+load_config() {
+  if [[ -f "$CONF" ]]; then
+    # shellcheck disable=SC1090
+    source "$CONF"
+    CONF_LOADED=1
+  fi
+  if [[ -z "$LOGFILE" ]]; then
+    LOGFILE="$LOGDIR/usque.log"
+  fi
+  resolve_lang 0
+}
+
+validate_config() {
+  if [[ -z "$BIND" ]]; then
+    err_msg err_cfg_bind_empty "$CONF"
+    exit 1
+  fi
+  if [[ "$PORT" != <-> ]] || (( PORT < 1 || PORT > 65535 )); then
+    err_msg err_cfg_port "$PORT"
+    exit 1
+  fi
+  if [[ "$LOG_MAX_SIZE_MB" != <-> ]] || (( LOG_MAX_SIZE_MB < 1 )); then
+    err_msg err_cfg_max_size "$LOG_MAX_SIZE_MB"
+    exit 1
+  fi
+  if [[ "$LOG_KEEP_COUNT" != <-> ]]; then
+    err_msg err_cfg_keep_count "$LOG_KEEP_COUNT"
+    exit 1
+  fi
+  if [[ "$LOG_CHECK_INTERVAL" != <-> ]] || (( LOG_CHECK_INTERVAL < 60 )); then
+    err_msg err_cfg_interval "$LOG_CHECK_INTERVAL"
+    exit 1
+  fi
+}
+
+need() {
+  [[ -x "$BIN" ]] || { err_msg err_bin_not_found "$BIN"; exit 1; }
+  [[ -f "$CFG" ]] || { err_msg err_cfg_not_found "$CFG"; exit 1; }
+  mkdir -p "$LOGDIR" "$HOME/Library/LaunchAgents"
+}
+
+# --- Shared plist XML builders, atomic writer & pure-zsh parser ---
+build_plist_doc() {
+  local label="$1"
+  local tail_xml="$2"
+  shift 2
+  local esc_label="" args_xml="" arg=""
+
+  xml_escape_str "$label"
+  esc_label="$REPLY"
+  for arg in "$@"; do
+    xml_escape_str "$arg"
+    args_xml+="    <string>${REPLY}</string>"$'\n'
+  done
+
+  REPLY="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\"
+  \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key><string>${esc_label}</string>
+  <key>ProgramArguments</key>
+  <array>
+${args_xml}  </array>
+${tail_xml}
+</dict>
+</plist>"
+}
+
+build_main_plist_xml() {
+  local esc_dir="" esc_log="" tail_xml=""
+  xml_escape_str "$DIR"; esc_dir="$REPLY"
+  xml_escape_str "$LOGFILE"; esc_log="$REPLY"
+  tail_xml="  <key>WorkingDirectory</key><string>${esc_dir}</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>${esc_log}</string>
+  <key>StandardErrorPath</key><string>${esc_log}</string>"
+  build_plist_doc "$LABEL" "$tail_xml" \
+    "$BIN" "-c" "$CFG" "socks" "-b" "$BIND" "-p" "$PORT" "--always-reconnect" "${EXTRA[@]}"
+}
+
+build_logrotate_plist_xml() {
+  local tail_xml="  <key>StartInterval</key><integer>${LOG_CHECK_INTERVAL}</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityBackgroundIO</key><true/>
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>/dev/null</string>"
+  build_plist_doc "$LOGROTATE_LABEL" "$tail_xml" \
+    "/bin/zsh" "$SCRIPT_PATH" "logs" "rotate" "--quiet"
+}
+
+write_atomic_plist() {
+  local dest="$1"
+  local content="$2"
+  local expected_disk="${content}"$'\n'
+  local tmp="${dest}.tmp.$$"
+  local lint_err=""
+
+  if read_file_raw "$dest" && [[ "$REPLY" == "$expected_disk" ]]; then
+    return 0
+  fi
+
+  mkdir -p "${dest:h}"
+  print -r -- "$content" > "$tmp"
+  if ! plutil -lint "$tmp" >/dev/null 2>&1; then
+    lint_err="$(plutil -lint "$tmp" 2>&1 || true)"
+    rm -f "$tmp"
+    err_msg err_plist_lint "$dest" "$lint_err"
+    exit 1
+  fi
+  mv -f "$tmp" "$dest"
+}
+
+write_plist() {
+  need
+  local xml=""
+  build_main_plist_xml
+  xml="$REPLY"
+  write_atomic_plist "$PLIST" "$xml"
+}
+
+write_logrotate_plist() {
+  mkdir -p "$LOGDIR" "$HOME/Library/LaunchAgents"
+  local xml=""
+  build_logrotate_plist_xml
+  xml="$REPLY"
+  write_atomic_plist "$LOGROTATE_PLIST" "$xml"
+}
+
+read_plist_xml() {
+  read_file_raw "$1" || return 1
+  if [[ "$REPLY" == bplist00* ]]; then
+    REPLY="$(/usr/bin/plutil -convert xml1 -o - "$1" 2>/dev/null || true)"
+    [[ -n "$REPLY" ]] || return 1
+  fi
+  return 0
+}
+
+extract_plist_program_args() {
+  local xml="$1"
+  local rest="" arr_body="" raw_val=""
+  PLIST_PROG_ARGS=()
+
+  [[ "$xml" == *"<key>ProgramArguments</key>"* ]] || return 1
+  rest="${xml#*<key>ProgramArguments</key>}"
+  [[ "$rest" == *"<array>"*"</array>"* ]] || return 0
+  rest="${rest#*<array>}"
+  arr_body="${rest%%</array>*}"
+
+  while [[ -n "$arr_body" ]]; do
+    arr_body="${arr_body#"${arr_body%%[![:space:]]*}"}"
+    [[ -n "$arr_body" ]] || break
+    if [[ "$arr_body" == "<string/>"* ]]; then
+      PLIST_PROG_ARGS+=("")
+      arr_body="${arr_body#<string/>}"
+    elif [[ "$arr_body" == "<string>"*"</string>"* ]]; then
+      arr_body="${arr_body#<string>}"
+      raw_val="${arr_body%%</string>*}"
+      xml_unescape_str "$raw_val"
+      PLIST_PROG_ARGS+=("$REPLY")
+      arr_body="${arr_body#*</string>}"
+    elif [[ "$arr_body" == "<!--"*"-->"* ]]; then
+      arr_body="${arr_body#*-->}"
+    else
+      break
+    fi
+  done
+  return 0
+}
+
+detect_config_drift() {
+  local -i main_loaded="${1:-0}" rot_loaded="${2:-0}"
+  local actual_xml="" expected_xml="" parsed_bind="" parsed_port=""
+  local -i i=1 n=0 after_socks=0
+
+  DRIFT_MAIN=0
+  DRIFT_ROTATE=0
+  DRIFT_ANY=0
+  ACTUAL_BIND="$BIND"
+  ACTUAL_PORT="$PORT"
+  ACTUAL_ROT_SCRIPT=""
+
+  if (( main_loaded )) && read_plist_xml "$PLIST"; then
+    actual_xml="$REPLY"
+    build_main_plist_xml
+    expected_xml="$REPLY"
+    if [[ "${actual_xml%$'\n'}" != "${expected_xml%$'\n'}" ]]; then
+      DRIFT_MAIN=1
+      DRIFT_ANY=1
+      if extract_plist_program_args "$actual_xml"; then
+        n=${#PLIST_PROG_ARGS[@]}
+        i=1
+        after_socks=0
+        while (( i <= n )); do
+          case "${PLIST_PROG_ARGS[$i]}" in
+            socks)
+              after_socks=1
+              ;;
+            -b)
+              if (( after_socks && i < n )) && [[ -z "$parsed_bind" ]]; then
+                i=$(( i + 1 ))
+                parsed_bind="${PLIST_PROG_ARGS[$i]}"
+              fi
+              ;;
+            -p)
+              if (( after_socks && i < n )) && [[ -z "$parsed_port" ]]; then
+                i=$(( i + 1 ))
+                parsed_port="${PLIST_PROG_ARGS[$i]}"
+              fi
+              ;;
+          esac
+          i=$(( i + 1 ))
+        done
+        [[ -n "$parsed_bind" ]] && ACTUAL_BIND="$parsed_bind"
+        [[ "$parsed_port" == <-> ]] && ACTUAL_PORT="$parsed_port"
+      fi
+    fi
+  fi
+
+  if (( rot_loaded )) && read_plist_xml "$LOGROTATE_PLIST"; then
+    actual_xml="$REPLY"
+    build_logrotate_plist_xml
+    expected_xml="$REPLY"
+    if [[ "${actual_xml%$'\n'}" != "${expected_xml%$'\n'}" ]]; then
+      DRIFT_ROTATE=1
+      DRIFT_ANY=1
+      if extract_plist_program_args "$actual_xml"; then
+        ACTUAL_ROT_SCRIPT="${PLIST_PROG_ARGS[2]:-}"
+      fi
+    else
+      ACTUAL_ROT_SCRIPT="$SCRIPT_PATH"
+    fi
+  fi
+}
+
+# --- Unified launchd state & targeted lsof helpers ---
+is_loaded() {
+  launchctl print "$DOMAIN/$1" >/dev/null 2>&1
+}
+
+query_service() {
+  local label="$1"
+  local dump="" line="" trimmed="" key="" val=""
+  SVC_LOADED=0
+  SVC_STATE=""
+  SVC_PID=""
+  SVC_EXIT=""
+
+  dump="$(launchctl print "$DOMAIN/$label" 2>/dev/null)" || return 1
+  SVC_LOADED=1
+
+  for line in "${(@f)dump}"; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    [[ "$trimmed" == *" = "* ]] || continue
+    key="${trimmed%% = *}"
+    val="${trimmed#* = }"
+    case "$key" in
+      state)
+        [[ -z "$SVC_STATE" ]] && SVC_STATE="$val"
+        ;;
+      pid)
+        [[ -z "$SVC_PID" ]] && SVC_PID="$val"
+        ;;
+      "last exit code")
+        [[ -z "$SVC_EXIT" ]] && SVC_EXIT="$val"
+        ;;
+    esac
+    if [[ -n "$SVC_STATE" && -n "$SVC_EXIT" ]]; then
+      if [[ "$SVC_STATE" != "running" || -n "$SVC_PID" ]]; then
+        break
+      fi
+    fi
+  done
+  return 0
+}
+
+scan_lsof_output() {
+  local lsof_out="$1"
+  local port="$2"
+  local svc_pid="${3:-}"
+  local line="" cmd="" lpid="" first_cmd="" first_pid=""
+  local -a words=()
+  local -i line_no=0
+
+  LISTENER_OWNED=0
+  LISTENER_CMD=""
+  LISTENER_PID=""
+
+  [[ -n "$lsof_out" ]] || return 1
+
+  for line in "${(@f)lsof_out}"; do
+    line_no=$(( line_no + 1 ))
+    (( line_no == 1 )) && continue
+    [[ -n "$line" ]] || continue
+    if [[ "$line" == *" TCP "* ]]; then
+      [[ "$line" == *":${port} "* || "$line" == *":${port}" || "$line" == *":${port}("* ]] || continue
+    fi
+    words=(${=line})
+    cmd="${words[1]:-}"
+    lpid="${words[2]:-}"
+    [[ -n "$cmd" && -n "$lpid" ]] || continue
+    if [[ "$cmd" == "usque" || ( -n "$svc_pid" && "$lpid" == "$svc_pid" ) ]]; then
+      LISTENER_OWNED=1
+      LISTENER_CMD="$cmd"
+      LISTENER_PID="$lpid"
+      return 0
+    fi
+    if [[ -z "$first_cmd" ]]; then
+      first_cmd="$cmd"
+      first_pid="$lpid"
+    fi
+  done
+
+  if [[ -n "$first_cmd" ]]; then
+    LISTENER_CMD="$first_cmd"
+    LISTENER_PID="$first_pid"
+    return 0
+  fi
+  return 1
+}
+
+check_pid_listening() {
+  local port="$1"
+  local svc_pid="$2"
+  local lsof_out=""
+  lsof_out="$(lsof -nP -a -p "$svc_pid" -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+  scan_lsof_output "$lsof_out" "$port" "$svc_pid" >/dev/null 2>&1 && (( LISTENER_OWNED ))
+}
+
+find_port_listener() {
+  local port="$1"
+  local svc_pid="${2:-}"
+  local lsof_out=""
+
+  LISTENER_OWNED=0
+  LISTENER_CMD=""
+  LISTENER_PID=""
+
+  if [[ -n "$svc_pid" ]]; then
+    lsof_out="$(lsof -nP -a -p "$svc_pid" -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+    if scan_lsof_output "$lsof_out" "$port" "$svc_pid" && (( LISTENER_OWNED )); then
+      return 0
+    fi
+  fi
+
+  lsof_out="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+  scan_lsof_output "$lsof_out" "$port" "$svc_pid" || true
+}
+
+bootout_wait() {
+  local label="$1"
+  local -i i=0
+  if ! is_loaded "$label"; then
+    return 0
+  fi
+  launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
+  while is_loaded "$label" && (( i < 50 )); do
+    sleep 0.1
+    i=$(( i + 1 ))
+  done
+  if is_loaded "$label"; then
+    warn_msg warn_bootout_timeout "$label"
+    return 1
+  fi
+  return 0
+}
+
+bootstrap_service() {
+  local label="$1"
+  local plist="$2"
+  launchctl bootstrap "$DOMAIN" "$plist"
+  launchctl enable "$DOMAIN/$label" 2>/dev/null || true
+}
+
+wait_for_service_ready() {
+  local -i i=0
+  while (( i < 25 )); do
+    if query_service "$LABEL" && [[ "$SVC_STATE" == "running" && -n "$SVC_PID" ]]; then
+      if check_pid_listening "$PORT" "$SVC_PID"; then
+        return 0
+      fi
+    fi
+    sleep 0.1
+    i=$(( i + 1 ))
+  done
+  return 1
+}
+
+report_startup() {
+  local ready_key="$1"
+  local triggered_key="$2"
+  if wait_for_service_ready; then
+    ok_msg "$ready_key" "${SVC_PID:-unknown}" "$BIND" "$PORT"
+  else
+    ok_msg "$triggered_key"
+  fi
+}
+
+cleanup_legacy_logs() {
+  local -a removed=()
+  local legacy=""
+  for legacy in "$LOGDIR/stdout.log" "$LOGDIR/stderr.log"; do
+    if [[ -f "$legacy" ]]; then
+      rm -f "$legacy"
+      removed+=("${legacy:t}")
+    fi
+  done
+  if (( ${#removed[@]} > 0 )); then
+    info_msg info_legacy_cleaned "${(j:, :)removed}"
+  fi
+}
+
+# --- Shared log stats & rotate lock helpers ---
+collect_log_stats() {
+  local -A st=()
+  local f="" legacy=""
+
+  LOG_ACTIVE_EXISTS=0
+  LOG_ACTIVE_SZ=0
+  LOG_ARCHIVE_SZ=0
+  LOG_LEGACY_SZ=0
+  LOG_TOTAL_SZ=0
+  LOG_ARCHIVES=("${LOGFILE}".*.gz(Non))
+  LOG_LEGACY_FILES=()
+  LOG_FILE_SIZES=()
+  LOG_FILE_MTIMES=()
+
+  if [[ -f "$LOGFILE" ]] && zstat -H st "$LOGFILE" 2>/dev/null; then
+    LOG_ACTIVE_EXISTS=1
+    LOG_ACTIVE_SZ="${st[size]}"
+    LOG_FILE_SIZES[$LOGFILE]="${st[size]}"
+    LOG_FILE_MTIMES[$LOGFILE]="${st[mtime]}"
+  fi
+
+  for f in "${LOG_ARCHIVES[@]}"; do
+    if zstat -H st "$f" 2>/dev/null; then
+      LOG_ARCHIVE_SZ=$(( LOG_ARCHIVE_SZ + st[size] ))
+      LOG_FILE_SIZES[$f]="${st[size]}"
+      LOG_FILE_MTIMES[$f]="${st[mtime]}"
+    else
+      LOG_FILE_SIZES[$f]=0
+      LOG_FILE_MTIMES[$f]=0
+    fi
+  done
+
+  for legacy in "$LOGDIR/stdout.log" "$LOGDIR/stderr.log"; do
+    if [[ -f "$legacy" ]] && zstat -H st "$legacy" 2>/dev/null; then
+      LOG_LEGACY_FILES+=("$legacy")
+      LOG_LEGACY_SZ=$(( LOG_LEGACY_SZ + st[size] ))
+      LOG_FILE_SIZES[$legacy]="${st[size]}"
+      LOG_FILE_MTIMES[$legacy]="${st[mtime]}"
+    fi
+  done
+
+  LOG_TOTAL_SZ=$(( LOG_ACTIVE_SZ + LOG_ARCHIVE_SZ + LOG_LEGACY_SZ ))
+}
+
+cleanup_rotate_lock() {
+  if [[ -n "${ROTATE_TMP:-}" ]]; then
+    rm -f "$ROTATE_TMP" "${ROTATE_TMP}.gz" 2>/dev/null || true
+    ROTATE_TMP=""
+  fi
+  if [[ -n "${ROTATE_LOCK:-}" && -d "$ROTATE_LOCK" ]]; then
+    rm -rf "$ROTATE_LOCK" 2>/dev/null || true
+    ROTATE_LOCK=""
+  fi
+}
+
+acquire_rotate_lock() {
+  local lockdir="$LOGDIR/.rotate.lock"
+  local pidfile="$lockdir/pid"
+  local lock_pid=""
+  local -A st=()
+  local -i attempt=0 stale=0 mtime=0
+
+  mkdir -p "$LOGDIR"
+  while ! mkdir "$lockdir" 2>/dev/null; do
+    stale=0
+    if read_file_raw "$pidfile"; then
+      lock_pid="${REPLY//[[:space:]]/}"
+      if [[ "$lock_pid" == <-> ]]; then
+        if ! kill -0 "$lock_pid" 2>/dev/null; then
+          stale=1
+        fi
+      else
+        stale=1
+      fi
+    else
+      if zstat -H st "$lockdir" 2>/dev/null; then
+        mtime="${st[mtime]}"
+      else
+        mtime=0
+      fi
+      if (( EPOCHSECONDS - mtime > 10 )); then
+        stale=1
+      fi
+    fi
+
+    if (( stale )); then
+      rm -rf "$lockdir" 2>/dev/null || true
+      continue
+    fi
+
+    attempt=$(( attempt + 1 ))
+    if (( attempt >= 20 )); then
+      err_msg err_rotate_lock "$lockdir"
+      return 1
+    fi
+    sleep 0.1
+  done
+
+  ROTATE_LOCK="$lockdir"
+  print -r -- "$$" > "$pidfile"
+  trap 'cleanup_rotate_lock' EXIT INT TERM
+}
+
+release_rotate_lock() {
+  cleanup_rotate_lock
+  trap - EXIT INT TERM
+}
+
+# --- Commands: Lifecycle ---
+cmd_install() {
+  local interval_h=""
+  need
+  xattr -dr com.apple.quarantine "$BIN" 2>/dev/null || true
+
+  write_plist
+  write_logrotate_plist
+
+  bootout_wait "$LABEL"
+  bootstrap_service "$LABEL" "$PLIST"
+  launchctl kickstart -k "$DOMAIN/$LABEL"
+
+  bootout_wait "$LOGROTATE_LABEL"
+  bootstrap_service "$LOGROTATE_LABEL" "$LOGROTATE_PLIST"
+
+  report_startup ok_install_ready ok_install_triggered
+  format_interval "$LOG_CHECK_INTERVAL"
+  interval_h="$REPLY"
+  ok_msg ok_logrotate_enabled "$interval_h" "$LOG_MAX_SIZE_MB" "$LOG_KEEP_COUNT"
+
+  cleanup_legacy_logs
+}
+
+cmd_start() {
+  need
+  if query_service "$LABEL"; then
+    if [[ "$SVC_STATE" == "running" && -n "$SVC_PID" ]]; then
+      ok_msg ok_already_running "$SVC_PID"
+    else
+      launchctl enable "$DOMAIN/$LABEL" 2>/dev/null || true
+      launchctl kickstart "$DOMAIN/$LABEL"
+      report_startup ok_started_ready ok_start_triggered
+    fi
+  else
+    write_plist
+    bootstrap_service "$LABEL" "$PLIST"
+    report_startup ok_started_ready ok_start_triggered
+  fi
+
+  if ! is_loaded "$LOGROTATE_LABEL"; then
+    write_logrotate_plist
+    bootstrap_service "$LOGROTATE_LABEL" "$LOGROTATE_PLIST"
+    info_msg info_logrotate_synced
+  fi
+}
+
+cmd_stop() {
+  if ! is_loaded "$LABEL"; then
+    info_msg info_not_running
+    return 0
+  fi
+  bootout_wait "$LABEL"
+  ok_msg ok_stopped
+}
+
+cmd_restart() {
+  need
+  bootout_wait "$LABEL"
+  write_plist
+  bootstrap_service "$LABEL" "$PLIST"
+
+  write_logrotate_plist
+  bootout_wait "$LOGROTATE_LABEL"
+  bootstrap_service "$LOGROTATE_LABEL" "$LOGROTATE_PLIST"
+
+  report_startup ok_restarted_ready ok_restarted_triggered
+}
+
+cmd_uninstall() {
+  local -i purge=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --purge)   purge=1 ;;
+      -h|--help) print_help uninstall; return 0 ;;
+      *)         err_msg err_unknown_opt "$1"; exit 1 ;;
+    esac
+    shift
+  done
+
+  bootout_wait "$LABEL" || true
+  rm -f "$PLIST"
+  bootout_wait "$LOGROTATE_LABEL" || true
+  rm -f "$LOGROTATE_PLIST"
+
+  if (( purge )); then
+    if [[ -d "$LOGDIR" ]]; then
+      rm -f "$LOGFILE" "${LOGFILE}".*.gz(N) "$LOGDIR/stdout.log" "$LOGDIR/stderr.log"
+      rm -rf "$LOGDIR/.rotate.lock"
+      rmdir "$LOGDIR" 2>/dev/null || true
+    fi
+    ok_msg ok_uninstalled_purged
+  else
+    ok_msg ok_uninstalled_kept
+  fi
+}
+
+# --- Commands: Logs ---
+cmd_logs_view() {
+  local -i lines=80 follow=1
+  while (( $# > 0 )); do
+    case "$1" in
+      -n|--lines)
+        (( $# >= 2 )) || { err_msg err_lines_missing "$1"; exit 1; }
+        shift
+        [[ "$1" == <-> ]] || { err_msg err_lines_invalid "$1"; exit 1; }
+        lines="$1"
+        ;;
+      --no-follow|--once) follow=0 ;;
+      -f|--follow)        follow=1 ;;
+      -h|--help)          print_help logs; return 0 ;;
+      *)                  err_msg err_unknown_opt_logs "$1"; exit 1 ;;
+    esac
+    shift
+  done
+
+  if [[ ! -f "$LOGFILE" ]]; then
+    if [[ -f "$LOGDIR/stderr.log" ]]; then
+      warn_msg warn_no_log_has_legacy "$LOGFILE"
+    else
+      info_msg info_no_logfile "$LOGFILE"
+    fi
+    return 0
+  fi
+
+  if (( follow )); then
+    if [[ -t 1 ]]; then
+      info_msg info_following_log "${LOGFILE:t}" >&2
+    fi
+    exec tail -n "$lines" -F "$LOGFILE"
+  else
+    exec tail -n "$lines" "$LOGFILE"
+  fi
+}
+
+cmd_logs_rotate() {
+  local -i force=0 quiet=0 size=0 threshold=0 gz_size=0 i=0
+  local -A st=()
+  local f="" idx="" size_h="" gz_size_h=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      -f|--force) force=1 ;;
+      -q|--quiet) quiet=1 ;;
+      -h|--help)  print_help logs; return 0 ;;
+      *)          err_msg err_unknown_opt "$1"; exit 1 ;;
+    esac
+    shift
+  done
+
+  threshold=$(( LOG_MAX_SIZE_MB * 1048576 ))
+
+  # Ultra-fast zero-fork background path (--quiet without --force):
+  # Exit immediately via builtin zstat without loading i18n or touching lockdir.
+  if (( quiet && ! force )); then
+    [[ -f "$LOGFILE" ]] || return 0
+    zstat -H st "$LOGFILE" 2>/dev/null || return 0
+    (( st[size] >= threshold && st[size] > 0 )) || return 0
+  fi
+
+  if [[ ! -f "$LOGFILE" ]]; then
+    (( quiet )) || info_msg info_rotate_no_file "$LOGFILE"
+    return 0
+  fi
+
+  acquire_rotate_lock
+
+  if ! zstat -H st "$LOGFILE" 2>/dev/null; then
+    release_rotate_lock
+    (( quiet )) || info_msg info_rotate_no_file "$LOGFILE"
+    return 0
+  fi
+  size="${st[size]}"
+
+  if (( size == 0 )); then
+    release_rotate_lock
+    (( quiet )) || info_msg info_rotate_empty
+    return 0
+  fi
+
+  if (( ! force && size < threshold )); then
+    release_rotate_lock
+    if (( ! quiet )); then
+      format_bytes "$size"
+      size_h="$REPLY"
+      info_msg info_rotate_below "$size_h" "$LOG_MAX_SIZE_MB"
+    fi
+    return 0
+  fi
+
+  if (( LOG_KEEP_COUNT == 0 )); then
+    : > "$LOGFILE"
+    rm -f "${LOGFILE}".*.gz(N)
+    release_rotate_lock
+    if (( ! quiet )); then
+      format_bytes "$size"
+      size_h="$REPLY"
+      ok_msg ok_rotate_zero_keep "$size_h"
+    fi
+    return 0
+  fi
+
+  ROTATE_TMP="${LOGFILE:h}/.${LOGFILE:t}.rotating.$$"
+  [[ ! -e "$ROTATE_TMP" ]] || rm -f "$ROTATE_TMP"
+  cp -c -p "$LOGFILE" "$ROTATE_TMP" 2>/dev/null || cp -p "$LOGFILE" "$ROTATE_TMP"
+  : > "$LOGFILE"
+  gzip -f "$ROTATE_TMP"
+
+  # Prune archives at or above LOG_KEEP_COUNT
+  for f in "${LOGFILE}".*.gz(N); do
+    idx="${f#${LOGFILE}.}"
+    idx="${idx%.gz}"
+    if [[ "$idx" == <-> ]] && (( idx >= LOG_KEEP_COUNT )); then
+      rm -f "$f"
+    fi
+  done
+
+  # Shift remaining archives: N-1 -> N ... 1 -> 2
+  i=$(( LOG_KEEP_COUNT - 1 ))
+  while (( i >= 1 )); do
+    if [[ -f "${LOGFILE}.${i}.gz" ]]; then
+      mv -f "${LOGFILE}.${i}.gz" "${LOGFILE}.$(( i + 1 )).gz"
+    fi
+    i=$(( i - 1 ))
+  done
+
+  mv -f "${ROTATE_TMP}.gz" "${LOGFILE}.1.gz"
+  ROTATE_TMP=""
+
+  stat_size "${LOGFILE}.1.gz"
+  gz_size="$REPLY"
+  release_rotate_lock
+
+  if (( ! quiet )); then
+    format_bytes "$size"; size_h="$REPLY"
+    format_bytes "$gz_size"; gz_size_h="$REPLY"
+    ok_msg ok_rotate_done "$size_h" "${LOGFILE:t}.1.gz" "$gz_size_h" "$LOG_KEEP_COUNT"
+  fi
+}
+
+cmd_logs_clear() {
+  local -i current_only=0 archives_only=0 freed=0
+  local f="" legacy="" freed_h=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --current-only)  current_only=1 ;;
+      --archives-only) archives_only=1 ;;
+      -h|--help)       print_help logs; return 0 ;;
+      *)               err_msg err_unknown_opt "$1"; exit 1 ;;
+    esac
+    shift
+  done
+
+  if (( current_only && archives_only )); then
+    err_msg err_clear_conflict
+    exit 1
+  fi
+
+  if [[ ! -d "$LOGDIR" ]]; then
+    info_msg info_clear_no_dir
+    return 0
+  fi
+
+  acquire_rotate_lock
+  collect_log_stats
+
+  if (( ! archives_only && LOG_ACTIVE_EXISTS )); then
+    freed=$(( freed + LOG_ACTIVE_SZ ))
+    : > "$LOGFILE"
+  fi
+
+  if (( ! current_only )); then
+    for f in "${LOG_ARCHIVES[@]}"; do
+      freed=$(( freed + ${LOG_FILE_SIZES[$f]:-0} ))
+      rm -f "$f"
+    done
+    for legacy in "${LOG_LEGACY_FILES[@]}"; do
+      freed=$(( freed + ${LOG_FILE_SIZES[$legacy]:-0} ))
+      rm -f "$legacy"
+    done
+  fi
+
+  release_rotate_lock
+
+  if (( freed > 0 )); then
+    format_bytes "$freed"
+    freed_h="$REPLY"
+    ok_msg ok_clear_done "$freed_h"
+  else
+    info_msg info_clear_already_empty
+  fi
+}
+
+cmd_logs_size() {
+  local LC_NUMERIC=C
+  local -i threshold=0 sz=0 mtime_epoch=0
+  local pct="0" f="" mtime="" legacy="" rot_status="" active_h="" sz_h="" total_h="" interval_h="" title_str=""
+  local -a legacy_desc=()
+
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help) print_help logs; return 0 ;;
+      *)         err_msg err_unknown_opt "$1"; exit 1 ;;
+    esac
+    shift
+  done
+
+  threshold=$(( LOG_MAX_SIZE_MB * 1048576 ))
+  collect_log_stats
+
+  format_msg logs_size_title
+  title_str="$REPLY"
+  print -r -- "${C_BOLD}${title_str}${C_RESET}"
+  msg logs_size_dir "$LOGDIR"
+
+  if (( LOG_ACTIVE_EXISTS )); then
+    if (( threshold > 0 )); then
+      printf -v pct "%.0f" $(( LOG_ACTIVE_SZ * 100.0 / threshold ))
+    else
+      pct="0"
+    fi
+    format_bytes "$LOG_ACTIVE_SZ"
+    active_h="$REPLY"
+    msg logs_size_active "${LOGFILE:t}" "$active_h" "$LOG_MAX_SIZE_MB" "$pct"
+  else
+    msg logs_size_active_none "$C_DIM" "${LOGFILE:t}" "$C_RESET"
+  fi
+
+  if (( ${#LOG_ARCHIVES[@]} > 0 )); then
+    msg logs_size_archives_hdr "${#LOG_ARCHIVES[@]}"
+    for f in "${LOG_ARCHIVES[@]}"; do
+      sz="${LOG_FILE_SIZES[$f]:-0}"
+      mtime_epoch="${LOG_FILE_MTIMES[$f]:-0}"
+      if (( mtime_epoch > 0 )); then
+        strftime -s mtime "%Y-%m-%d %H:%M" "$mtime_epoch" 2>/dev/null || mtime="-"
+      else
+        mtime="-"
+      fi
+      format_bytes "$sz"
+      sz_h="$REPLY"
+      printf "    - %-18s %9s  %s\n" "${f:t}" "$sz_h" "$mtime"
+    done
+  else
+    msg logs_size_archives_none "$C_DIM" "$C_RESET"
+  fi
+
+  for legacy in "${LOG_LEGACY_FILES[@]}"; do
+    sz="${LOG_FILE_SIZES[$legacy]:-0}"
+    format_bytes "$sz"
+    legacy_desc+=("${legacy:t} (${REPLY})")
+  done
+  if (( ${#legacy_desc[@]} > 0 )); then
+    msg logs_size_legacy "$C_YELLOW" "$C_RESET" "${(j:, :)legacy_desc}"
+  fi
+
+  format_bytes "$LOG_TOTAL_SZ"
+  total_h="$REPLY"
+  msg logs_size_total "$C_BOLD" "$total_h" "$C_RESET"
+
+  if is_loaded "$LOGROTATE_LABEL"; then
+    rot_status="${C_GREEN}active${C_RESET}"
+  else
+    rot_status="${C_YELLOW}not loaded${C_RESET}"
+  fi
+  format_interval "$LOG_CHECK_INTERVAL"
+  interval_h="$REPLY"
+  msg logs_size_rotation "$rot_status" "$interval_h" "$LOG_MAX_SIZE_MB" "$LOG_KEEP_COUNT"
+}
+
+cmd_logs() {
+  local sub="${1:-}"
+  case "$sub" in
+    clear|clean) shift; cmd_logs_clear "$@" ;;
+    rotate)      shift; cmd_logs_rotate "$@" ;;
+    size|stats)  shift; cmd_logs_size "$@" ;;
+    help)        print_help logs ;;
+    *)           cmd_logs_view "$@" ;;
+  esac
+}
+
+# --- Commands: Status & Test ---
+cmd_status() {
+  local -i healthy=1 main_loaded=0 rot_loaded=0 status_log_total=0
+  local main_state="" main_pid="" main_exit="" rot_exit=""
+  local title_str="" uptime_str="" uptime_part="" exit_part=""
+  local proxy_drift_suffix="" proxy_line="" search_pid=""
+  local active_h="" total_h="" rot_warn="" interval_h=""
+  local cfg_drift_suffix="" cfg_line=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help) print_help main; return 0 ;;
+      *)         err_msg err_unknown_opt "$1"; exit 1 ;;
+    esac
+    shift
+  done
+
+  if query_service "$LABEL"; then
+    main_loaded=1
+    main_state="$SVC_STATE"
+    main_pid="$SVC_PID"
+    main_exit="$SVC_EXIT"
+  fi
+
+  if query_service "$LOGROTATE_LABEL"; then
+    rot_loaded=1
+    rot_exit="$SVC_EXIT"
+  fi
+
+  detect_config_drift "$main_loaded" "$rot_loaded"
+
+  format_msg status_title
+  title_str="$REPLY"
+  print -r -- "${C_BOLD}${title_str}${C_RESET}"
+
+  # 1. Service status
+  if (( main_loaded )); then
+    if [[ "$main_state" == "running" && -n "$main_pid" ]] && kill -0 "$main_pid" 2>/dev/null; then
+      uptime_str="$(ps -o etime= -p "$main_pid" 2>/dev/null || true)"
+      uptime_str="${uptime_str#"${uptime_str%%[![:space:]]*}"}"
+      uptime_str="${uptime_str%"${uptime_str##*[![:space:]]}"}"
+      if [[ -n "$uptime_str" ]]; then
+        format_msg status_uptime_suffix "$uptime_str"
+        uptime_part="$REPLY"
+      fi
+      msg status_svc_running "$C_GREEN" "$C_RESET" "$main_pid" "$uptime_part"
+    else
+      healthy=0
+      if [[ -n "$main_exit" ]]; then
+        format_msg status_svc_exit_suffix "$main_exit"
+        exit_part="$REPLY"
+      fi
+      msg status_svc_other "$C_YELLOW" "${main_state:-loaded}" "$C_RESET" "$exit_part"
+    fi
+  else
+    healthy=0
+    msg status_svc_unloaded "$C_RED" "$C_RESET"
+  fi
+
+  # 2. Port listening status (checks ACTUAL_PORT so drifted config doesn't falsely mark running service dead)
+  if (( main_loaded )) && [[ "${ACTUAL_BIND}:${ACTUAL_PORT}" != "${BIND}:${PORT}" ]]; then
+    format_msg status_proxy_drift "$C_YELLOW" "$BIND" "$PORT" "$C_RESET"
+    proxy_drift_suffix="$REPLY"
+  fi
+
+  if [[ "$main_state" == "running" && -n "$main_pid" ]]; then
+    search_pid="$main_pid"
+  fi
+  find_port_listener "$ACTUAL_PORT" "$search_pid"
+
+  if (( LISTENER_OWNED )); then
+    format_msg status_proxy_ok "$C_GREEN" "$ACTUAL_BIND" "$ACTUAL_PORT" "$C_RESET" "$LISTENER_CMD" "$LISTENER_PID"
+    proxy_line="$REPLY"
+  elif [[ -n "$LISTENER_CMD" ]]; then
+    healthy=0
+    format_msg status_proxy_conflict "$C_YELLOW" "$ACTUAL_PORT" "$C_RESET" "$LISTENER_CMD" "$LISTENER_PID"
+    proxy_line="$REPLY"
+  else
+    healthy=0
+    format_msg status_proxy_none "$C_RED" "$ACTUAL_PORT" "$C_RESET"
+    proxy_line="$REPLY"
+  fi
+  print -r -- "${proxy_line}${proxy_drift_suffix}"
+
+  # 3. Log & auto-rotate status
+  collect_log_stats
+  status_log_total=$(( LOG_ACTIVE_SZ + LOG_ARCHIVE_SZ ))
+  format_bytes "$status_log_total"
+  total_h="$REPLY"
+
+  if (( LOG_ACTIVE_EXISTS )); then
+    format_bytes "$LOG_ACTIVE_SZ"
+    active_h="$REPLY"
+    msg status_log_present "$active_h" "$LOG_MAX_SIZE_MB" "${#LOG_ARCHIVES[@]}" "$total_h"
+  else
+    msg status_log_missing "$C_DIM" "$C_RESET" "${#LOG_ARCHIVES[@]}" "$total_h"
+  fi
+
+  if (( rot_loaded )); then
+    if [[ -n "$ACTUAL_ROT_SCRIPT" && ! -f "$ACTUAL_ROT_SCRIPT" ]]; then
+      format_msg status_rot_script_missing "$C_YELLOW" "$C_RESET"
+      rot_warn="$REPLY"
+    fi
+    if [[ -n "$rot_exit" && "$rot_exit" != "0" && "$rot_exit" != "(never exited)" ]]; then
+      format_msg status_rot_last_exit "$C_YELLOW" "$rot_exit" "$C_RESET"
+      rot_warn+="$REPLY"
+    fi
+    format_interval "$LOG_CHECK_INTERVAL"
+    interval_h="$REPLY"
+    msg status_rot_active "$C_GREEN" "$C_RESET" "$interval_h" "$LOG_MAX_SIZE_MB" "$LOG_KEEP_COUNT" "$rot_warn"
+  else
+    msg status_rot_unloaded "$C_YELLOW" "$C_RESET"
+  fi
+
+  # 4. Config summary & drift notice
+  if (( DRIFT_ANY )); then
+    format_msg status_cfg_drift "$C_YELLOW" "$C_RESET"
+    cfg_drift_suffix="$REPLY"
+  fi
+  if (( CONF_LOADED )); then
+    format_msg status_cfg_loaded "$C_CYAN" "$C_RESET" "$CONF"
+    cfg_line="$REPLY"
+  else
+    format_msg status_cfg_default "$C_DIM" "$C_RESET"
+    cfg_line="$REPLY"
+  fi
+  print -r -- "${cfg_line}${cfg_drift_suffix}"
+
+  (( healthy )) && return 0 || return 1
+}
+
+cmd_test() {
+  local LC_NUMERIC=C
+  local -i raw=0 timeout=10 curl_rc=0 got_warm=0 got_cold=0
+  local curl_out="" line="" k="" v="" rest="" urlnum="" t_tot="" t_start="" t_pre=""
+  local time_sec="0" warp="" ip="" loc="" colo="" http_ver="" tls_ver=""
+  local latency_ms="" cold_ms="" handshake_part="" warp_display="" colo_part="" tls_part=""
+  local trace_url="https://cloudflare.com/cdn-cgi/trace"
+  local -F rtt_val=0.0 cold_val=0.0 f_tot=0.0 f_start=0.0 f_pre=0.0
+  local -A trace=()
+  local -a raw_lines=() err_lines=()
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --raw) raw=1 ;;
+      -t|--timeout)
+        (( $# >= 2 )) || { err_msg err_timeout_missing "$1"; exit 1; }
+        shift
+        [[ "$1" == <-> ]] && (( $1 >= 1 )) || { err_msg err_timeout_invalid "$1"; exit 1; }
+        timeout="$1"
+        ;;
+      -h|--help)
+        print_help test
+        return 0
+        ;;
+      *) err_msg err_unknown_opt "$1"; exit 1 ;;
+    esac
+    shift
+  done
+
+  if (( raw )); then
+    curl_out="$(curl -sS --connect-timeout 5 --max-time "$timeout" \
+      -x "socks5h://${BIND}:${PORT}" \
+      "$trace_url" 2>&1)" || curl_rc=$?
+  else
+    curl_out="$(curl -sS --fail-early --connect-timeout 5 --max-time "$timeout" \
+      -x "socks5h://${BIND}:${PORT}" \
+      -o /dev/null "$trace_url" \
+      -o - "$trace_url" \
+      -w $'\n__USQUE_TIMING__=%{urlnum}:%{time_total}:%{time_starttransfer}:%{time_pretransfer}\n' \
+      2>&1)" || curl_rc=$?
+  fi
+
+  if (( curl_rc != 0 )); then
+    for line in "${(@f)curl_out}"; do
+      line="${line%$'\r'}"
+      [[ -n "$line" && "$line" != __USQUE_TIMING__=* && "$line" != __USQUE_TIME_TOTAL__=* ]] && err_lines+=("$line")
+    done
+    err_msg err_test_failed "$BIND" "$PORT" "$curl_rc"
+    (( ${#err_lines[@]} > 0 )) && print -r -- "  ${C_DIM}${(F)err_lines}${C_RESET}" >&2
+    info_msg info_test_hint
+    return "$curl_rc"
+  fi
+
+  for line in "${(@f)curl_out}"; do
+    line="${line%$'\r'}"
+    if [[ "$line" == __USQUE_TIMING__=* ]]; then
+      rest="${line#__USQUE_TIMING__=}"
+      urlnum="${rest%%:*}"; rest="${rest#*:}"
+      t_tot="${rest%%:*}"; rest="${rest#*:}"
+      t_start="${rest%%:*}"
+      t_pre="${rest#*:}"
+
+      f_tot=0.0; f_start=0.0; f_pre=0.0
+      [[ "$t_tot" == (<->|<->.<->|.<->) ]]   && f_tot="$t_tot"
+      [[ "$t_start" == (<->|<->.<->|.<->) ]] && f_start="$t_start"
+      [[ "$t_pre" == (<->|<->.<->|.<->) ]]   && f_pre="$t_pre"
+
+      if [[ "$urlnum" == "0" ]]; then
+        cold_val="$f_tot"
+        got_cold=1
+      elif [[ "$urlnum" == "1" ]]; then
+        if (( f_start > f_pre && f_start > 0.0 )); then
+          rtt_val=$(( f_start - f_pre ))
+        else
+          rtt_val="$f_tot"
+        fi
+        got_warm=1
+      fi
+      continue
+    elif [[ "$line" == __USQUE_TIME_TOTAL__=* ]]; then
+      time_sec="${line#__USQUE_TIME_TOTAL__=}"
+      [[ "$time_sec" == (<->|<->.<->|.<->) ]] && rtt_val="$time_sec"
+      continue
+    fi
+    [[ -n "$line" ]] && raw_lines+=("$line")
+    if [[ "$line" == *=* ]]; then
+      k="${line%%=*}"
+      v="${line#*=}"
+      trace[$k]="$v"
+    fi
+  done
+
+  if (( raw )); then
+    print -r -- "${(F)raw_lines}"
+    return 0
+  fi
+
+  if (( ! got_warm && got_cold )); then
+    rtt_val="$cold_val"
+  fi
+
+  warp="${trace[warp]:-}"
+  ip="${trace[ip]:-}"
+  loc="${trace[loc]:-}"
+  colo="${trace[colo]:-}"
+  http_ver="${trace[http]:-}"
+  tls_ver="${trace[tls]:-}"
+
+  printf -v latency_ms "%.0f ms" $(( rtt_val * 1000.0 ))
+  if (( got_warm && got_cold )); then
+    printf -v cold_ms "%.0f ms" $(( cold_val * 1000.0 ))
+    format_msg test_handshake_suffix "$cold_ms"
+    handshake_part="$REPLY"
+  fi
+
+  case "$warp" in
+    on|plus) warp_display="${C_GREEN}${warp}${C_RESET}" ;;
+    *)       warp_display="${C_YELLOW}${warp:-unknown}${C_RESET}" ;;
+  esac
+
+  if [[ -n "$colo" ]]; then
+    format_msg test_colo_suffix "$colo"
+    colo_part="$REPLY"
+  fi
+  if [[ -n "$tls_ver" ]]; then
+    tls_part=" · $tls_ver"
+  fi
+
+  ok_msg ok_test_passed "$BIND" "$PORT"
+  msg test_line_warp "$warp_display"
+  msg test_line_ip "${ip:-unknown}"
+  msg test_line_region "${loc:-unknown}" "$colo_part"
+  msg test_line_proto "${http_ver:-unknown}" "$tls_part"
+  msg test_line_latency "${latency_ms}${handshake_part}"
+}
+
+# --- Commands: Config ---
+cmd_config_init() {
+  local -i force=0
+  while (( $# > 0 )); do
+    case "$1" in
+      -f|--force) force=1 ;;
+      -h|--help)  print_help config_init; return 0 ;;
+      *)          err_msg err_unknown_opt "$1"; exit 1 ;;
+    esac
+    shift
+  done
+
+  if [[ -f "$CONF" ]] && (( ! force )); then
+    warn_msg warn_cfg_exists "$CONF"
+    return 1
+  fi
+
+  mkdir -p "$DIR"
+  if [[ "$UI_LANG" == "zh" ]]; then
+    print -r -- "# usquectl 設定檔（zsh 語法）
+# 修改服務或輪替設定後，請執行 \`usquectl restart\` 套用至 launchd plist。
+
+# 介面語言（\"en\" = 英文 [預設]，\"zh\" = 繁體中文）
+USQUECTL_LANG=\"${UI_LANG}\"
+
+# SOCKS5 監聽位址與埠號
+BIND=\"127.0.0.1\"
+PORT=1080
+
+# 傳遞給 \`usque socks\` 的額外參數（zsh 陣列）
+EXTRA=(-s zt-masque.cloudflareclient.com)
+
+# 自動日誌輪替設定（copytruncate + gzip，不會中斷連線）
+LOG_MAX_SIZE_MB=5        # 單一 usque.log 超過多少 MB 時觸發輪替（>= 1）
+LOG_KEEP_COUNT=3         # 最多保留幾份 .gz 壓縮備份（設為 0 則僅截斷清空而不留備份）
+LOG_CHECK_INTERVAL=3600  # 背景排程檢查間隔（秒，預設 3600 = 每小時，>= 60）" > "$CONF"
+  else
+    print -r -- "# usquectl configuration file (zsh syntax)
+# Run \`usquectl restart\` after changing service or log rotation settings.
+
+# CLI language (\"en\" = English [default], \"zh\" = Traditional Chinese)
+USQUECTL_LANG=\"${UI_LANG}\"
+
+# SOCKS5 bind address and port
+BIND=\"127.0.0.1\"
+PORT=1080
+
+# Extra arguments passed to \`usque socks\` (zsh array)
+EXTRA=(-s zt-masque.cloudflareclient.com)
+
+# Automatic log rotation (copytruncate + gzip, zero downtime)
+LOG_MAX_SIZE_MB=5        # Rotate when usque.log exceeds this size in MB (>= 1)
+LOG_KEEP_COUNT=3         # Max .gz archives to keep (0 = truncate only, no backups)
+LOG_CHECK_INTERVAL=3600  # Background check interval in seconds (default: 3600 = 1 hour, >= 60)" > "$CONF"
+  fi
+
+  ok_msg ok_cfg_created "$CONF"
+  info_msg info_cfg_apply_hint
+}
+
+cmd_config_show() {
+  local title_str="" keep_str="" interval_h="" interval_str=""
+  format_msg cfg_show_title
+  title_str="$REPLY"
+  print -r -- "${C_BOLD}${title_str}${C_RESET}"
+  if (( CONF_LOADED )); then
+    msg cfg_show_src_loaded "$C_GREEN" "$C_RESET" "$CONF"
+  else
+    msg cfg_show_src_default "$C_DIM" "$CONF" "$C_RESET"
+  fi
+  format_msg cfg_show_keep_unit "$LOG_KEEP_COUNT"
+  keep_str="$REPLY"
+  format_interval "$LOG_CHECK_INTERVAL"
+  interval_h="$REPLY"
+  format_msg cfg_show_interval_val "$LOG_CHECK_INTERVAL" "$interval_h"
+  interval_str="$REPLY"
+
+  print -r -- "  USQUECTL_LANG     : $UI_LANG"
+  print -r -- "  SCRIPT_PATH       : $SCRIPT_PATH"
+  print -r -- "  DIR               : $DIR"
+  print -r -- "  BIN               : $BIN"
+  print -r -- "  CFG               : $CFG"
+  print -r -- "  LOGFILE           : $LOGFILE"
+  print -r -- "  BIND              : $BIND"
+  print -r -- "  PORT              : $PORT"
+  print -r -- "  EXTRA             : (${(j: :)EXTRA})"
+  print -r -- "  LOG_MAX_SIZE_MB   : ${LOG_MAX_SIZE_MB} MB"
+  print -r -- "  LOG_KEEP_COUNT    : $keep_str"
+  print -r -- "  LOG_CHECK_INTERVAL: $interval_str"
+}
+
+cmd_config() {
+  local sub="${1:-show}"
+  case "$sub" in
+    show)
+      shift || true
+      if (( $# > 0 )); then
+        init_early_lang
+        case "$1" in
+          -h|--help) print_help config; return 0 ;;
+          *)         err_msg err_unknown_opt "$1"; exit 1 ;;
+        esac
+      fi
+      load_config
+      validate_config
+      cmd_config_show
+      ;;
+    init)
+      shift || true
+      init_early_lang
+      cmd_config_init "$@"
+      ;;
+    path)
+      print -r -- "$CONF"
+      ;;
+    -h|--help|help)
+      init_early_lang
+      print_help config
+      ;;
+    *)
+      init_early_lang
+      err_msg err_unknown_config_sub "$sub"
+      exit 1
+      ;;
+  esac
+}
+
+# --- Commands: Shell Completion ---
+cmd_completion() {
+  local shell_name=""
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help|help)
+        print_help completion
+        return 0
+        ;;
+      -*)
+        err_msg err_unknown_opt "$1"
+        exit 1
+        ;;
+      *)
+        if [[ -n "$shell_name" ]]; then
+          err_msg err_unknown_opt "$1"
+          exit 1
+        fi
+        shell_name="$1"
+        ;;
+    esac
+    shift
+  done
+
+  case "${shell_name:-zsh}" in
+    zsh) ;;
+    *)
+      err_msg err_unsupported_shell "$shell_name"
+      exit 1
+      ;;
+  esac
+
+  print -r -- '#compdef usquectl
+
+_usquectl() {
+  local curcontext="$curcontext" state line
+  typeset -A opt_args
+
+  local -a top_cmds=(
+    "install:Install and start main service and background log rotation"
+    "start:Start service if not already running"
+    "stop:Gracefully stop the main service"
+    "restart:Reload usquectl.conf, regenerate plists, and restart service"
+    "status:Show service state, port, log usage, and config drift"
+    "uninstall:Unload and remove LaunchAgents"
+    "logs:View, inspect, rotate, or clear service logs"
+    "test:Test WARP connectivity, exit IP, and latency via SOCKS5"
+    "config:Show effective config, create template, or print path"
+    "completion:Generate Zsh tab completion script"
+    "help:Show help message"
+  )
+
+  _arguments -C \
+    "--lang=[Override display language]:language:(en zh)" \
+    "(-h --help)"{-h,--help}"[Show help message]" \
+    "1:command:->cmd" \
+    "*::arg:->args" && return 0
+
+  case "$state" in
+    cmd)
+      _describe -t commands "usquectl command" top_cmds
+      ;;
+    args)
+      case "${line[1]}" in
+        uninstall)
+          _arguments \
+            "--lang=[Override display language]:language:(en zh)" \
+            "--purge[Also clear the logs directory]" \
+            "(-h --help)"{-h,--help}"[Show help message]"
+          ;;
+        test)
+          _arguments \
+            "--lang=[Override display language]:language:(en zh)" \
+            "--raw[Print full raw cdn-cgi/trace response]" \
+            "(-t --timeout)"{-t,--timeout}"=[Set curl max timeout in seconds]:seconds:(5 10 15 30)" \
+            "(-h --help)"{-h,--help}"[Show help message]"
+          ;;
+        config)
+          local -a cfg_subs=(
+            "show:Show effective configuration values and source"
+            "init:Generate a commented usquectl.conf template"
+            "path:Print the path to usquectl.conf"
+            "help:Show config usage"
+          )
+          if (( CURRENT == 2 )); then
+            if [[ "${words[2]}" == -* ]]; then
+              _arguments \
+                "--lang=[Override display language]:language:(en zh)" \
+                "(-h --help)"{-h,--help}"[Show help message]"
+            else
+              _describe -t cfg-subcommands "config subcommand" cfg_subs
+            fi
+          else
+            local sub="${words[2]}"
+            shift words
+            (( CURRENT-- ))
+            case "$sub" in
+              init)
+                _arguments \
+                  "--lang=[Override display language]:language:(en zh)" \
+                  "(-f --force)"{-f,--force}"[Overwrite existing config file]" \
+                  "(-h --help)"{-h,--help}"[Show help message]"
+                ;;
+              show)
+                _arguments \
+                  "--lang=[Override display language]:language:(en zh)" \
+                  "(-h --help)"{-h,--help}"[Show help message]"
+                ;;
+            esac
+          fi
+          ;;
+        logs)
+          local -a log_subs=(
+            "size:Show log size, .gz archives, and auto-rotation status"
+            "stats:Alias for size"
+            "rotate:Check threshold or force copytruncate + gzip rotation"
+            "clear:Clear active log and rotated .gz archives"
+            "clean:Alias for clear"
+            "help:Show logs usage"
+          )
+          if (( CURRENT == 2 )) && [[ "${words[2]}" != -* ]]; then
+            _describe -t log-subcommands "logs subcommand" log_subs
+          else
+            case "${words[2]}" in
+              rotate)
+                shift words
+                (( CURRENT-- ))
+                _arguments \
+                  "--lang=[Override display language]:language:(en zh)" \
+                  "(-f --force)"{-f,--force}"[Force rotation regardless of size]" \
+                  "(-q --quiet)"{-q,--quiet}"[Suppress informational output]" \
+                  "(-h --help)"{-h,--help}"[Show help message]"
+                ;;
+              clear|clean)
+                shift words
+                (( CURRENT-- ))
+                _arguments \
+                  "--lang=[Override display language]:language:(en zh)" \
+                  "(--archives-only)--current-only[Truncate active log only]" \
+                  "(--current-only)--archives-only[Remove .gz archives and legacy logs only]" \
+                  "(-h --help)"{-h,--help}"[Show help message]"
+                ;;
+              size|stats)
+                shift words
+                (( CURRENT-- ))
+                _arguments \
+                  "--lang=[Override display language]:language:(en zh)" \
+                  "(-h --help)"{-h,--help}"[Show help message]"
+                ;;
+              help)
+                ;;
+              *)
+                _arguments \
+                  "--lang=[Override display language]:language:(en zh)" \
+                  "(-n --lines)"{-n,--lines}"=[Show the last N lines]:lines:(20 50 80 200)" \
+                  "(--no-follow --once)"{--no-follow,--once}"[Print once without following]" \
+                  "(-f --follow)"{-f,--follow}"[Follow log output live]" \
+                  "(-h --help)"{-h,--help}"[Show help message]"
+                ;;
+            esac
+          fi
+          ;;
+        completion)
+          _arguments \
+            "--lang=[Override display language]:language:(en zh)" \
+            "(-h --help)"{-h,--help}"[Show help message]" \
+            "1:shell:(zsh)"
+          ;;
+        *)
+          _arguments \
+            "--lang=[Override display language]:language:(en zh)" \
+            "(-h --help)"{-h,--help}"[Show help message]"
+          ;;
+      esac
+      ;;
+  esac
+}
+
+if [[ "${funcstack[1]:-}" == "_usquectl" ]]; then
+  _usquectl "$@"
+elif (( $+functions[compdef] )); then
+  compdef _usquectl usquectl
+fi'
+}
+
+# --- Main dispatch ---
+main() {
+  parse_global_args "$@"
+  set -- "${REMAINING_ARGS[@]}"
+
+  local cmd="${1:-status}"
+  case "$cmd" in
+    -h|--help|help)
+      init_early_lang
+      print_help main
+      return 0
+      ;;
+    config)
+      shift || true
+      cmd_config "$@"
+      return 0
+      ;;
+    completion)
+      shift || true
+      init_early_lang
+      cmd_completion "$@"
+      return 0
+      ;;
+  esac
+
+  load_config
+  validate_config
+
+  shift || true
+  case "$cmd" in
+    install)   cmd_install "$@" ;;
+    start)     cmd_start "$@" ;;
+    stop)      cmd_stop "$@" ;;
+    restart)   cmd_restart "$@" ;;
+    status)    cmd_status "$@" ;;
+    logs)      cmd_logs "$@" ;;
+    test)      cmd_test "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    *)
+      err_msg err_unknown_cmd "$cmd"
+      print_help main >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
